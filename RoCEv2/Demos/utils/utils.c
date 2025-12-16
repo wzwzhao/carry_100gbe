@@ -12,6 +12,16 @@ void init_recv_args(struct recv_args *args)
     args->device_id = 0;
     // by default, the number of sge is 1
     args->nsge = 1;
+    // by default, recv wr num (cq depth) is 512
+    args->recv_wr_num = 512;
+    // by default, 2500000 packets per file
+    args->pkts_per_file = 2500000;
+    // by default, IO batch packets (for fwrite) is 4096
+    args->io_batch_pkts = 4096;
+    // by default, IO chunks (writer buffers) is 8
+    args->io_num_chunks = 8;
+    // by default, do not pin IO thread
+    args->io_core = -1;
 }
 /*
 Parsse the command line arguments for recv.
@@ -30,7 +40,13 @@ void parse_recv_args(struct recv_args *args, int argc, char *argv[])
         {.name = "dport", .has_arg = required_argument, .flag = NULL, .val = 261},
         {.name = "disable-recv", .has_arg = no_argument, .flag = NULL, .val = 262},
         {.name = "nsge", .has_arg = required_argument, .flag = NULL, .val = 263},
+        {.name = "recv-wr", .has_arg = required_argument, .flag = NULL, .val = 264},
         {.name = "gpu", .has_arg = required_argument, .flag = NULL, .val = 'g'},
+        {.name = "save", .has_arg = required_argument, .flag = NULL, .val = 265},
+        {.name = "pkts-per-file", .has_arg = required_argument, .flag = NULL, .val = 266},
+        {.name = "io-batch", .has_arg = required_argument, .flag = NULL, .val = 267},
+        {.name = "io-chunks", .has_arg = required_argument, .flag = NULL, .val = 268},
+        {.name = "io-core", .has_arg = required_argument, .flag = NULL, .val = 269},
         {.name = "help", .has_arg = no_argument, .flag = NULL, .val = 'h'},
         {0, 0, 0, 0}
     };
@@ -81,9 +97,28 @@ void parse_recv_args(struct recv_args *args, int argc, char *argv[])
             case 263:
                 sscanf(optarg, "%hhd", &args->nsge);
                 break;
+            case 264:
+                sscanf(optarg, "%u", &args->recv_wr_num);
+                break;
             case 'g':
                 args->use_gpu = 1;
                 args->gpu_id = atoi(optarg);
+                break;
+            case 265:
+                args->save_file = (char *)malloc(strlen(optarg) + 1);
+                strcpy(args->save_file, optarg);
+                break;
+            case 266:
+                sscanf(optarg, "%u", &args->pkts_per_file);
+                break;
+            case 267:
+                sscanf(optarg, "%u", &args->io_batch_pkts);
+                break;
+            case 268:
+                sscanf(optarg, "%u", &args->io_num_chunks);
+                break;
+            case 269:
+                sscanf(optarg, "%d", &args->io_core);
                 break;
             case 'h':
                 args->help_info = 1;
@@ -135,7 +170,15 @@ void print_recv_info(struct recv_args *args){
     if(args->use_gpu)
         printf("    use_gpu: %d, gpu_id: %d\n", args->use_gpu, args->gpu_id);
     printf("    nsge: %d\n", args->nsge);
+    printf("    recv_wr_num: %u\n", args->recv_wr_num);
     printf("    disable_recv: %d\n", args->disable_recv);
+    if(args->save_file) {
+        printf("    save_file: %s\n", args->save_file);
+        printf("    pkts_per_file: %u\n", args->pkts_per_file);
+        printf("    io_batch_pkts: %u\n", args->io_batch_pkts);
+        printf("    io_num_chunks: %u\n", args->io_num_chunks);
+        printf("    io_core: %d\n", args->io_core);
+    }
     printf("**********************************************\n");
 }
 
@@ -144,7 +187,8 @@ Free the recv arguments.
 */
 void free_recv_args(struct recv_args *args)
 {
-    // nothing to free for now
+    if(args->save_file)
+        free(args->save_file);
     return;
 }
 

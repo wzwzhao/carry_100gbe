@@ -28,11 +28,17 @@ struct pkt_info {
 struct recv_args {
     uint8_t device_id;
     uint8_t nsge;
+    uint32_t recv_wr_num;      // number of recv work requests (CQ depth)
     struct pkt_info pkt_info;
     uint8_t use_gpu;
     uint8_t gpu_id;
     uint8_t disable_recv;
     uint8_t help_info;
+    char *save_file;  // file path to save received packets
+    uint32_t pkts_per_file;  // number of packets per file (default: 2500000)
+    uint32_t io_batch_pkts;   // packets per IO batch (default: 4096)
+    uint32_t io_num_chunks;   // number of IO chunks for writer thread (default: 8)
+    int32_t io_core;          // cpu core for IO thread (-1 means no pin)
 };
 
 // for send args

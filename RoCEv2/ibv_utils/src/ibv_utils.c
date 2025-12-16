@@ -1,3 +1,6 @@
+#include <errno.h>
+#include <string.h>
+
 #include <infiniband/verbs.h>
 #include <poll.h> 
 
@@ -233,9 +236,13 @@ int register_memory(struct ibv_utils_res *ib_res, void *addr, size_t total_lengt
     // TODO: add more access control
     ib_res->mr = ibv_reg_mr(ib_res->pd, addr, total_length, IBV_ACCESS_LOCAL_WRITE);
     if(!ib_res->mr){
-        ibv_utils_error("Failed to register memory.\n");
+        int e = errno;
+        fprintf(stderr,
+                "[%s %s] IBV-UTILS ERROR: ibv_reg_mr failed, errno=%d (%s), addr=%p, length=%zu\n",
+                __DATE__, __TIME__, e, strerror(e), addr, total_length);
         return -1;
     }
+    
     // create sge
     // TODO: the number of sge should be set according to the user's requirement
     // TODO: Do we have to set the send_wr_num and recv_wr_num to be the same??

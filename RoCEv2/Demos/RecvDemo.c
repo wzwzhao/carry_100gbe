@@ -7,6 +7,8 @@
 #include <assert.h>
 #include <unistd.h>
 #include <getopt.h>
+#include <pthread.h>
+#include <sched.h>
 #include <infiniband/verbs.h>
 
 #include "cuda.h"
@@ -15,6 +17,289 @@
 #include "ibv_utils.h"
 #include "pkt_gen.h"
 #include "utils.h"
+
+typedef struct {
+    uint8_t  *data;         // buffer for packet payloads
+    uint32_t *pkt_lens;     // per-packet length
+    uint32_t  pkt_capacity; // max packets per chunk (io_batch_pkts)
+    uint32_t  pkt_count;    // number of valid packets in this chunk
+    size_t    len;          // total bytes used in data
+    int       state;        // 0 = free, 1 = ready to write, 2 = being written (internal)
+} io_chunk_t;
+
+typedef struct {
+    FILE    *fp;
+    char     base_path[512];
+    char     current_filename[512];
+    uint32_t pkts_per_file;
+    uint32_t pkts_written_in_file;
+    uint32_t file_index;
+
+    io_chunk_t *chunks;
+    uint32_t    num_chunks;
+    size_t      chunk_buf_size;
+
+    uint32_t produce_idx;
+    uint32_t consume_idx;
+    int      stop;
+
+    pthread_mutex_t mtx;
+    pthread_cond_t  cond_has_data;
+    pthread_cond_t  cond_has_space;
+
+    int io_core; // -1 means no pin
+} io_thread_ctx_t;
+
+static void *io_thread_func(void *arg);
+static int  io_ctx_init(io_thread_ctx_t *ctx, const struct recv_args *args);
+static void io_ctx_destroy(io_thread_ctx_t *ctx);
+static int  io_enqueue_packet(io_thread_ctx_t *ctx,
+                              const void *pkt_buf,
+                              uint32_t pkt_len,
+                              uint8_t use_gpu);
+static void io_submit_completions(io_thread_ctx_t *ctx,
+                                  struct ibv_utils_res *ibv_res,
+                                  void *buf,
+                                  int msgs_completed,
+                                  uint8_t use_gpu);
+
+/*
+Generate filename with index for file rotation
+*/
+static void generate_filename(const char *base_path, uint32_t index, char *filename, size_t filename_size)
+{
+    char dir[256] = "";
+    char base[256] = "";
+    char ext[32] = ".bin";
+    
+    const char *last_slash = strrchr(base_path, '/');
+    const char *last_backslash = strrchr(base_path, '\\');
+    const char *last_sep = (last_slash > last_backslash) ? last_slash : last_backslash;
+    
+    if (last_sep) {
+        int dir_len = last_sep - base_path + 1;
+        strncpy(dir, base_path, dir_len);
+        dir[dir_len] = '\0';
+        strcpy(base, last_sep + 1);
+    } else {
+        strcpy(base, base_path);
+    }
+    
+    // Extract extension
+    char *dot = strrchr(base, '.');
+    if (dot) {
+        *dot = '\0';
+        strcpy(ext, dot + 1);
+    }
+    
+    snprintf(filename, filename_size, "%s%s_%04u.%s", dir, base, index, ext);
+}
+
+/*
+IO thread context helpers
+*/
+static int io_ctx_init(io_thread_ctx_t *ctx, const struct recv_args *args)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    if (!args->save_file) {
+        return -1;
+    }
+    strncpy(ctx->base_path, args->save_file, sizeof(ctx->base_path) - 1);
+    ctx->pkts_per_file = args->pkts_per_file;
+    ctx->pkts_written_in_file = 0;
+    ctx->file_index = 0;
+
+    ctx->num_chunks = args->io_num_chunks > 0 ? args->io_num_chunks : 8;
+    uint32_t batch_pkts = args->io_batch_pkts > 0 ? args->io_batch_pkts : 4096;
+    ctx->chunk_buf_size = (size_t)PKT_LEN * batch_pkts;
+    ctx->io_core = args->io_core;
+
+    ctx->chunks = (io_chunk_t *)calloc(ctx->num_chunks, sizeof(io_chunk_t));
+    if (!ctx->chunks) {
+        printf("Failed to allocate IO chunks.\n");
+        return -1;
+    }
+    for (uint32_t i = 0; i < ctx->num_chunks; ++i) {
+        ctx->chunks[i].data = (uint8_t *)malloc(ctx->chunk_buf_size);
+        ctx->chunks[i].pkt_lens = (uint32_t *)malloc(batch_pkts * sizeof(uint32_t));
+        ctx->chunks[i].pkt_capacity = batch_pkts;
+        ctx->chunks[i].pkt_count = 0;
+        ctx->chunks[i].len = 0;
+        ctx->chunks[i].state = 0;
+        if (!ctx->chunks[i].data || !ctx->chunks[i].pkt_lens) {
+            printf("Failed to allocate IO chunk buffers.\n");
+            return -1;
+        }
+    }
+
+    pthread_mutex_init(&ctx->mtx, NULL);
+    pthread_cond_init(&ctx->cond_has_data, NULL);
+    pthread_cond_init(&ctx->cond_has_space, NULL);
+
+    generate_filename(ctx->base_path, ctx->file_index,
+                      ctx->current_filename, sizeof(ctx->current_filename));
+    ctx->fp = fopen(ctx->current_filename, "wb");
+    if (!ctx->fp) {
+        printf("Failed to open save file: %s\n", ctx->current_filename);
+        return -1;
+    }
+    printf("Open save file successfully: %s (pkts_per_file: %u)\n",
+           ctx->current_filename, ctx->pkts_per_file);
+    return 0;
+}
+
+static void io_ctx_destroy(io_thread_ctx_t *ctx)
+{
+    if (!ctx) return;
+    if (ctx->fp) {
+        fclose(ctx->fp);
+        ctx->fp = NULL;
+    }
+    if (ctx->chunks) {
+        for (uint32_t i = 0; i < ctx->num_chunks; ++i) {
+            free(ctx->chunks[i].data);
+            free(ctx->chunks[i].pkt_lens);
+        }
+        free(ctx->chunks);
+    }
+    pthread_mutex_destroy(&ctx->mtx);
+    pthread_cond_destroy(&ctx->cond_has_data);
+    pthread_cond_destroy(&ctx->cond_has_space);
+}
+
+static int io_enqueue_packet(io_thread_ctx_t *ctx,
+                             const void *pkt_buf,
+                             uint32_t pkt_len,
+                             uint8_t use_gpu)
+{
+    if (!ctx || !ctx->fp) return -1;
+
+    pthread_mutex_lock(&ctx->mtx);
+    while (1) {
+        io_chunk_t *chunk = &ctx->chunks[ctx->produce_idx];
+        // Wait for free chunk if current is still in use
+        while (chunk->state != 0) {
+            pthread_cond_wait(&ctx->cond_has_space, &ctx->mtx);
+            chunk = &ctx->chunks[ctx->produce_idx];
+        }
+
+        // If current chunk is full for packets or bytes, mark it ready and move to next
+        if (chunk->pkt_count == chunk->pkt_capacity ||
+            chunk->len + pkt_len > ctx->chunk_buf_size) {
+            if (chunk->pkt_count > 0) {
+                chunk->state = 1; // ready to write
+                pthread_cond_signal(&ctx->cond_has_data);
+                ctx->produce_idx = (ctx->produce_idx + 1) % ctx->num_chunks;
+                continue; // re-evaluate with new chunk
+            }
+        }
+
+        // Now we have a free chunk with enough space
+        if (chunk->len + pkt_len > ctx->chunk_buf_size) {
+            // should not happen because chunk->pkt_count == 0 here
+            pthread_mutex_unlock(&ctx->mtx);
+            return -1;
+        }
+
+        uint8_t *dst = chunk->data + chunk->len;
+        if (use_gpu) {
+            cudaMemcpy(dst, pkt_buf, pkt_len, cudaMemcpyDeviceToHost);
+        } else {
+            memcpy(dst, pkt_buf, pkt_len);
+        }
+        chunk->pkt_lens[chunk->pkt_count] = pkt_len;
+        chunk->pkt_count++;
+        chunk->len += pkt_len;
+        break;
+    }
+    pthread_mutex_unlock(&ctx->mtx);
+    return 0;
+}
+
+static void *io_thread_func(void *arg)
+{
+    io_thread_ctx_t *ctx = (io_thread_ctx_t *)arg;
+    while (1) {
+        pthread_mutex_lock(&ctx->mtx);
+        io_chunk_t *chunk = &ctx->chunks[ctx->consume_idx];
+        while (chunk->state != 1 && !ctx->stop) {
+            pthread_cond_wait(&ctx->cond_has_data, &ctx->mtx);
+            chunk = &ctx->chunks[ctx->consume_idx];
+        }
+        if (ctx->stop && chunk->state != 1) {
+            pthread_mutex_unlock(&ctx->mtx);
+            break;
+        }
+        // Mark as being written
+        chunk->state = 2;
+        uint32_t pkt_count = chunk->pkt_count;
+        size_t   len       = chunk->len;
+        pthread_mutex_unlock(&ctx->mtx);
+
+        // Write all packets in this chunk with file rotation by packet count
+        size_t offset = 0;
+        for (uint32_t i = 0; i < pkt_count; ++i) {
+            uint32_t plen = chunk->pkt_lens[i];
+            if (ctx->pkts_written_in_file >= ctx->pkts_per_file) {
+                fflush(ctx->fp);
+                fclose(ctx->fp);
+                printf("File %s closed. Saved %u packets.\n",
+                       ctx->current_filename, ctx->pkts_written_in_file);
+                ctx->file_index++;
+                generate_filename(ctx->base_path, ctx->file_index,
+                                  ctx->current_filename, sizeof(ctx->current_filename));
+                ctx->fp = fopen(ctx->current_filename, "wb");
+                if (!ctx->fp) {
+                    printf("Failed to open save file: %s\n", ctx->current_filename);
+                    // In case of error, stop writer
+                    pthread_mutex_lock(&ctx->mtx);
+                    ctx->stop = 1;
+                    pthread_mutex_unlock(&ctx->mtx);
+                    return NULL;
+                }
+                printf("Open save file successfully: %s\n", ctx->current_filename);
+                ctx->pkts_written_in_file = 0;
+            }
+            fwrite(chunk->data + offset, 1, plen, ctx->fp);
+            offset += plen;
+            ctx->pkts_written_in_file++;
+        }
+        (void)len; // len is not strictly needed since we track offset by pkt_lens
+
+        // Mark chunk as free again
+        pthread_mutex_lock(&ctx->mtx);
+        chunk->state = 0;
+        chunk->len = 0;
+        chunk->pkt_count = 0;
+        ctx->consume_idx = (ctx->consume_idx + 1) % ctx->num_chunks;
+        pthread_cond_signal(&ctx->cond_has_space);
+        pthread_mutex_unlock(&ctx->mtx);
+    }
+    // Final flush and close
+    if (ctx->fp) {
+        fflush(ctx->fp);
+        fclose(ctx->fp);
+        printf("Save file closed: %s (saved %u packets, total %u files)\n",
+               ctx->current_filename, ctx->pkts_written_in_file, ctx->file_index + 1);
+        ctx->fp = NULL;
+    }
+    return NULL;
+}
+
+static void io_submit_completions(io_thread_ctx_t *ctx,
+                                  struct ibv_utils_res *ibv_res,
+                                  void *buf,
+                                  int msgs_completed,
+                                  uint8_t use_gpu)
+{
+    if (!ctx) return;
+    for (int i = 0; i < msgs_completed; ++i) {
+        uint64_t wr_id   = ibv_res->wc[i].wr_id;
+        uint32_t pkt_len = ibv_res->wc[i].byte_len;
+        void *pkt_buf    = (uint8_t *)buf + wr_id * PKT_LEN;
+        io_enqueue_packet(ctx, pkt_buf, pkt_len, use_gpu);
+    }
+}
 
 /*
 Print out help information.
@@ -33,7 +318,11 @@ void print_recv_helper()
     printf("    --sport, source port number.\n");
     printf("    --dport, destination port number.\n");
     printf("    --gpu, allocate memory on GPU. the memory is allocated on the host by default.\n");
+    printf("    --recv-wr, number of recv work requests (CQ depth). Default 512.\n");
     printf("    --disable-recv, disable recv.\n");
+    printf("    --save, save received packets to file.\n");
+    printf("    --pkts-per-file, number of packets per file (default: 2500000).\n");
+    printf("    --io-batch, packets per IO batch for fwrite (default: 4096).\n");
     printf("    --help, -h,  print out the helper information.\n");
 }
 
@@ -44,10 +333,10 @@ int main(int argc, char *argv[]){
     uint64_t ns_elapsed;
     struct timespec ts_start;
     struct timespec ts_now;
-    int total_recv;
-    int total_recv_pre;
-    int msgs_completed;
-    float bandwidth;
+    int total_recv =0;
+    int total_recv_pre=0;
+    int msgs_completed=0;
+    float bandwidth=0.000f;
     struct recv_args args;
     init_recv_args(&args);
     parse_recv_args(&args, argc, argv);
@@ -77,7 +366,7 @@ int main(int argc, char *argv[]){
     printf("Open IB device successfully.\n");
 
     // only implement recv here
-    ret = create_ib_res(&ibv_res, 0, 512);
+    ret = create_ib_res(&ibv_res, 0, args.recv_wr_num);
     if (ret < 0) {
         printf("Failed to create ib resources.\n");
         return -2;
@@ -100,7 +389,7 @@ int main(int argc, char *argv[]){
 
     // register memory;
     void *buf;
-    uint32_t buf_size = PKT_LEN * 512 * ibv_res.recv_nsge;
+    uint32_t buf_size = PKT_LEN * args.recv_wr_num * ibv_res.recv_nsge;
     if (args.use_gpu) {
         int state;
         unsigned int flag = 1;
@@ -126,8 +415,7 @@ int main(int argc, char *argv[]){
     else
     {
         printf("Allocate memory on host.\n");
-        // buf = malloc(buf_size);
-        cudaMallocHost((void **)&buf, buf_size);
+        buf = malloc(buf_size);
         if (buf == NULL) {
             printf("Failed to allocate memory.\n");
             return -4;
@@ -137,6 +425,7 @@ int main(int argc, char *argv[]){
             printf("Allocate memory successfully.\n");
         }
     }
+    
     
     ret = register_memory(&ibv_res, buf, buf_size, PKT_LEN);
     if (ret < 0) {
@@ -159,6 +448,36 @@ int main(int argc, char *argv[]){
         printf("Create flow successfully.\n");
     }
 
+    // IO thread context (for file saving)
+    io_thread_ctx_t io_ctx;
+    memset(&io_ctx, 0, sizeof(io_ctx));
+    pthread_t io_thread;
+    int use_io_thread = 0;
+    if (args.save_file) {
+        if (io_ctx_init(&io_ctx, &args) == 0) {
+            use_io_thread = 1;
+            pthread_create(&io_thread, NULL, io_thread_func, &io_ctx);
+#ifdef CPU_SET
+            if (io_ctx.io_core >= 0) {
+                cpu_set_t cpuset;
+                CPU_ZERO(&cpuset);
+                CPU_SET(io_ctx.io_core, &cpuset);
+                int rc = pthread_setaffinity_np(io_thread, sizeof(cpu_set_t), &cpuset);
+                if (rc == 0)
+                    printf("Pinned IO thread to core %d\n", io_ctx.io_core);
+                else
+                    printf("Failed to pin IO thread to core %d (rc=%d)\n", io_ctx.io_core, rc);
+            }
+#else
+            if (io_ctx.io_core >= 0) {
+                printf("CPU affinity APIs not available; ignore io_core=%d\n", io_ctx.io_core);
+            }
+#endif
+        } else {
+            printf("Failed to initialize IO context. Continue without saving.\n");
+        }
+    }
+
     // recv
     while (1) {
         clock_gettime(CLOCK_MONOTONIC_RAW, &ts_now);
@@ -176,15 +495,47 @@ int main(int argc, char *argv[]){
         if(args.disable_recv == 0)msgs_completed = ib_recv(&ibv_res);
         if (msgs_completed < 0) {
             printf("Failed to recv.\n");
+            // On error, stop IO thread gracefully if running
+            if (use_io_thread) {
+                pthread_mutex_lock(&io_ctx.mtx);
+                io_ctx.stop = 1;
+                pthread_cond_broadcast(&io_ctx.cond_has_data);
+                pthread_mutex_unlock(&io_ctx.mtx);
+                pthread_join(io_thread, NULL);
+                io_ctx_destroy(&io_ctx);
+            }
+            if(args.use_gpu)
+                cudaFree(buf);
+            else
+                free(buf);
+            free_recv_args(&args);
+            destroy_ib_res(&ibv_res);
+            close_ib_device(&ibv_res);
             return -6;
         }
+        
+        // submit received packets to IO thread for saving
+        if (use_io_thread && msgs_completed > 0) {
+            io_submit_completions(&io_ctx, &ibv_res, buf, msgs_completed, args.use_gpu);
+        }
+        
         total_recv += msgs_completed;
     }
+    // stop IO thread and cleanup
+    if (use_io_thread) {
+        pthread_mutex_lock(&io_ctx.mtx);
+        io_ctx.stop = 1;
+        pthread_cond_broadcast(&io_ctx.cond_has_data);
+        pthread_mutex_unlock(&io_ctx.mtx);
+        pthread_join(io_thread, NULL);
+        io_ctx_destroy(&io_ctx);
+    }
+    
     if(args.use_gpu)
         cudaFree(buf);
     else
-        //free(buf);
-        cudaFreeHost(buf);
+        free(buf);   // 把原来的 cudaFreeHost(buf); 注释掉
+    
     free_recv_args(&args);
     destroy_ib_res(&ibv_res);
     close_ib_device(&ibv_res);

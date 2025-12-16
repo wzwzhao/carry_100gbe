@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.0.0)
+cmake_minimum_required(VERSION 3.5.0)
 
 # create project
 project(ibv_utils)
@@ -8,7 +8,11 @@ set(LIBNAME ibv_utils)
 # add compile options
 add_compile_options(-Wno-address-of-packed-member)
 # add source files
-aux_source_directory(src UTILS_SRC)
+#aux_source_directory(src UTILS_SRC)
+set(UTILS_SRC
+    src/ibv_utils_v2.c
+)
+
 # add include directories
 include_directories(include)
 # add library

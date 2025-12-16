@@ -20,7 +20,8 @@ set(UTILS_PATH utils)
 set(RECV_SRC RecvDemo.c)
 set(SEND_SRC SendDemo.c)
 set(RNICINFO_SRC RNICInfo.c)
-aux_source_directory(${UTILS_PATH} UTILS_SRC)
+# only use the updated utils.c (exclude legacy utils_orig.c to avoid duplicate symbols)
+set(UTILS_SRC ${UTILS_PATH}/utils.c)
 aux_source_directory(${PKT_GEN_PATH} PKT_GEN_SRC)
 # include ibv_utils header files
 include_directories(${IBV_UTILS_PATH}/include ${PKT_GEN_PATH})
@@ -31,8 +32,8 @@ link_directories(/usr/local/lib)
 link_libraries(ibv_utils)
 link_libraries(cuda)
 link_libraries(ibverbs)
-# add compile options
-add_compile_options(-arch=sm_86)
+link_libraries(pthread)
+# add compile options (let nvcc choose default GPU arch to avoid sm_86 incompatibility)
 
 # add executable
 cuda_add_executable(${EXECUTABLE_RECV} ${RECV_SRC} ${UTILS_SRC})

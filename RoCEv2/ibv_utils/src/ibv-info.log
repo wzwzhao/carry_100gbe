@@ -1,0 +1,12 @@
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Getting IB devices list. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Creating IB resources. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Initializing IB structure. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Creating pd. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Creating cq. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Creating qp. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Initializing IB resources. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: modify QP to INIT. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: modify QP to RTR. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: modify QP to RTS. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Registering memory. 
+[Dec  3 2025 17:31:22] IBV-UTILS WARN: Creating flow. 

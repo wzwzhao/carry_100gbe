@@ -1,7 +1,7 @@
 #ifndef __PKT_GEN_H__
 #define __PKT_GEN_H__
 
-#define PKT_LEN 8192
+#define PKT_LEN 8298
 
 struct udp_pkt{
     uint8_t dst_mac[6];
